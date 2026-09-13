@@ -222,6 +222,10 @@ void MdnsScanner::onMessageReceived(const Message &message)
 
 void MdnsScanner::onQueryTimeout()
 {
+	// A queued timeout can arrive after stopScan() has freed the server.
+	if (server == nullptr)
+		return;
+
 	foreach (auto serviceName, serviceNamesArray) {
 		Query query;
 		query.setName(serviceName);
