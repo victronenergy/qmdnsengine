@@ -49,6 +49,8 @@ public:
     QTimer timer;
     QUdpSocket ipv4Socket;
     QUdpSocket ipv6Socket;
+    QUdpSocket ipv4QuerySocket;
+    QUdpSocket ipv6QuerySocket;
 
 private Q_SLOTS:
 

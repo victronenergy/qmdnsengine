@@ -24,6 +24,8 @@
 
 #include <QtGlobal>
 
+#include <algorithm>
+
 #ifdef Q_OS_UNIX
 #  include <cerrno>
 #  include <cstring>
@@ -36,12 +38,28 @@
 #include <dns.h>
 #include <mdns.h>
 #include <message.h>
+#include <query.h>
 #include <server.h>
 #include "server_p.h"
 
 using namespace QMdnsEngine;
 
 static const char TAG[] = "[MDNSSV]";
+
+static bool hasAddress(const QNetworkInterface &networkInterface, QAbstractSocket::NetworkLayerProtocol protocol)
+{
+    const auto entries = networkInterface.addressEntries();
+    return std::any_of(entries.begin(), entries.end(), [protocol](const QNetworkAddressEntry &entry) {
+        return entry.ip().protocol() == protocol;
+    });
+}
+
+static void sendToGroup(QUdpSocket &socket, const QNetworkInterface &networkInterface,
+                        const QByteArray &packet, const QHostAddress &group)
+{
+    socket.setMulticastInterface(networkInterface);
+    socket.writeDatagram(packet, group, MdnsPort);
+}
 
 ServerPrivate::ServerPrivate(Server *server)
     : QObject(server),
@@ -50,6 +68,8 @@ ServerPrivate::ServerPrivate(Server *server)
     connect(&timer, &QTimer::timeout, this, &ServerPrivate::onTimeout);
     connect(&ipv4Socket, &QUdpSocket::readyRead, this, &ServerPrivate::onReadyRead);
     connect(&ipv6Socket, &QUdpSocket::readyRead, this, &ServerPrivate::onReadyRead);
+    connect(&ipv4QuerySocket, &QUdpSocket::readyRead, this, &ServerPrivate::onReadyRead);
+    connect(&ipv6QuerySocket, &QUdpSocket::readyRead, this, &ServerPrivate::onReadyRead);
 
     timer.setInterval(60 * 1000);
     timer.setSingleShot(true);
@@ -97,6 +117,15 @@ void ServerPrivate::onTimeout()
 
     bool ipv4Bound = bindSocket(ipv4Socket, QHostAddress::AnyIPv4);
     bool ipv6Bound = bindSocket(ipv6Socket, QHostAddress::AnyIPv6);
+
+    // Queries also go out from a port of their own, asking for a unicast
+    // answer. That answer reaches us also where incoming multicast is blocked.
+    if (ipv4QuerySocket.state() != QAbstractSocket::BoundState) {
+        ipv4QuerySocket.bind(QHostAddress::AnyIPv4);
+    }
+    if (ipv6QuerySocket.state() != QAbstractSocket::BoundState) {
+        ipv6QuerySocket.bind(QHostAddress::AnyIPv6);
+    }
 
     if (ipv4Bound || ipv6Bound) {
         const auto interfaces = QNetworkInterface::allInterfaces();
@@ -204,11 +233,42 @@ void Server::sendMessageToAll(const Message &message)
 {
     QByteArray packet;
     toPacket(message, packet);
-	qint64 bytesToIpV4;
-	qint64 bytesToIpV6;
-	bytesToIpV4 = d->ipv4Socket.writeDatagram(packet, MdnsIpv4Address, MdnsPort);
-	bytesToIpV6 = d->ipv6Socket.writeDatagram(packet, MdnsIpv6Address, MdnsPort);
+
+    QByteArray unicastQueryPacket;
+    if (!message.isResponse()) {
+        Message unicastQuery;
+        unicastQuery.setTransactionId(message.transactionId());
+        const auto queries = message.queries();
+        for (Query query : queries) {
+            query.setUnicastResponse(true);
+            unicastQuery.addQuery(query);
+        }
+        toPacket(unicastQuery, unicastQueryPacket);
+    }
+
+    // Send on each interface: without one, the OS sends multicast only on its
+    // default interface, and a device on another link never sees the message
+    const auto interfaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface &networkInterface : interfaces) {
+        const auto flags = networkInterface.flags();
+        if (!(flags & QNetworkInterface::IsUp) || !(flags & QNetworkInterface::CanMulticast) ||
+                (flags & QNetworkInterface::IsLoopBack)) {
+            continue;
+        }
+        if (hasAddress(networkInterface, QAbstractSocket::IPv4Protocol)) {
+            sendToGroup(d->ipv4Socket, networkInterface, packet, MdnsIpv4Address);
+            if (!unicastQueryPacket.isEmpty()) {
+                sendToGroup(d->ipv4QuerySocket, networkInterface, unicastQueryPacket, MdnsIpv4Address);
+            }
+        }
+        if (hasAddress(networkInterface, QAbstractSocket::IPv6Protocol)) {
+            sendToGroup(d->ipv6Socket, networkInterface, packet, MdnsIpv6Address);
+            if (!unicastQueryPacket.isEmpty()) {
+                sendToGroup(d->ipv6QuerySocket, networkInterface, unicastQueryPacket, MdnsIpv6Address);
+            }
+        }
 #if DEBUG_MDNSSCANNER_MESSAGES_DEBUG > 1
-	qDebug() << TAG << __FUNCTION__ << "| Transaction ID" << message.transactionId() <<  "| Bytes written IPv4:" << bytesToIpV4 << ", IPv6:" << bytesToIpV6;
+        qDebug() << TAG << __FUNCTION__ << "| Transaction ID" << message.transactionId() << "| Interface" << networkInterface.humanReadableName();
 #endif
+    }
 }
